@@ -25,7 +25,12 @@ RUN useradd -m -u 10001 app \
 COPY --chown=app:app monitor.py probe-demo-api.py ./
 COPY --chown=app:app config.example.ini ./
 
-USER app
+# Railway: volume /app/data di-mount sebagai milik root saat runtime,
+# sehingga user "app" (uid 10001) tidak bisa membuat /app/data/logs
+# (PermissionError, service CRASHED 15 Des 2026). Karena itu container
+# sengaja jalan sebagai root di Railway; kredensial tetap hanya lewat
+# environment, bukan file. Di host lain, USER app bisa diaktifkan lagi.
+# USER app  (dimatikan untuk Railway)
 
 # Default aman: mode baca-saja + path data di volume persisten.
 # Semua nilai ini boleh ditimpa dari Northflank Secrets / env var.
