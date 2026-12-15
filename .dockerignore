@@ -1,0 +1,9 @@
+# Jangan pernah masuk ke image Docker / repo:
+config.ini
+logs/
+__pycache__/
+*.pyc
+.git/
+state.json
+sim-50-usdt.md
+STOP
