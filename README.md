@@ -26,6 +26,14 @@ Dua cara menjalankan: di **laptop Windows** (bagian bawah) atau di
 > Override darurat: `MONITOR_POSITION_MODE=hedge|oneway|auto`
 > (default `auto`). Di Hedge semua order membawa `positionSide`
 > LONG/SHORT tanpa `reduceOnly`; di One-way parameter seperti dulu.
+>
+> **Entry LIMIT + S/R + EMA mode Normal** (v1.7.7, 15 Des 2026):
+> mode Normal tidak lagi buka posisi di harga market — entry
+> pakai LIMIT (GTC) di support terdekat (LONG) / resistance
+> terdekat (SHORT), TP di resistance/support terdekat (min 0,5%,
+> maks 5% dari entry; fallback TP 2,5% / SL 2%), dengan veto tren
+> EMA 9/20/50/200 di 5m, 15m, 1h, 4h. Order LIMIT yang tidak
+> terisi dalam 30 menit dibatalkan otomatis.
 
 ## Yang dibutuhkan
 

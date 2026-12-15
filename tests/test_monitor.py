@@ -371,6 +371,7 @@ def _base_cfg(tmp, read_only):
         "harian_sl_min_pct": 0.0015,
         "harian_tp2_rr": 2.0, "tp1_partial_pct": 0.40,
         "normal_max_loss_usdt": 0.50,
+        "normal_limit_entry_timeout_minutes": 30,
         "normal_universe_top_n": 50,
         "manual_close_pct": 0.60,
         "harian_manual_close_full_loss_usdt": 0.00,
@@ -2994,13 +2995,15 @@ def test_open_position_sets_effective_leverage():
     gagal lain = batal buka, order tidak dikirim."""
     import logging
     logging.disable(logging.CRITICAL)
-    # (1) Normal: set_leverage(5) dipanggil sebelum order MARKET.
+    # (1) Normal: set_leverage(5) dipanggil sebelum order LIMIT
+    # (v1.7.7: mode Normal tidak lagi MARKET).
     mc = MockClient()
     mon = M.Monitor(_base_cfg(tempfile.mkdtemp(), False), mc, _logger())
-    check("Open v1.5.47: set_leverage(5) sebelum MARKET",
+    check("Open v1.5.47: set_leverage(5) sebelum LIMIT (v1.7.7)",
           mon.open_position(_setup_normal_1547()) is True
           and mc.leverage_calls == [("TESTUSDT", 5)]
-          and any(c.get("type") == "MARKET" for c in mc.place_calls),
+          and any(c.get("type") == "LIMIT" for c in mc.place_calls)
+          and "TESTUSDT" in mon.state.get("pending_entries", {}),
           "lev=%s place=%s" % (mc.leverage_calls, mc.place_calls))
     # (2) -4028 'already exist' -> tetap buka.
     mc2 = MockClient()
@@ -4867,6 +4870,10 @@ def test_normal_tp1():
              "alasan": "uji"}
     check("TP1 normal: open_position berhasil",
           mon.open_position(dict(setup)) is True)
+    # v1.7.7: entry Normal kini LIMIT — simulasikan fill, baru TP1
+    # limit 40% dipasang oleh _check_pending_entries.
+    mc.positions = [_mock_position()]
+    mon._check_pending_entries()
     tp1 = [o for o in mc._orders if o.get("type") == "LIMIT"
            and o.get("reduceOnly") in ("true", True)]
     check("TP1 normal: limit reduce-only 40% terpasang @0,0099 qty 2000",
@@ -4921,11 +4928,19 @@ def test_normal_tp1():
     mon5.filters["TESTUSDT"] = {"tickSize": 0.0001, "stepSize": 1,
                                 "minQty": 1, "minNotional": 5}
     setup_tak_valid = dict(setup, tp=0.0100)  # TP2 = entry (salah sisi)
-    check("TP1 normal: TP2 = entry -> open jalan tanpa TP1",
+    check("TP1 normal: TP2 = entry -> open LIMIT jalan tanpa TP1",
           mon5.open_position(setup_tak_valid) is True
-          and not [o for o in mc5._orders if o.get("type") == "LIMIT"]
-          and mon5.state["positions"]["TESTUSDT"].get("tp1_price")
-          is None)
+          and not [o for o in mc5._orders
+                   if o.get("type") == "LIMIT"
+                   and o.get("reduceOnly") in ("true", True)])
+    # v1.7.7: simulasikan fill — posisi tetap tanpa TP1.
+    mc5.positions = [_mock_position()]
+    mon5._check_pending_entries()
+    check("TP1 normal: TP2 = entry -> sesudah fill tetap tanpa TP1",
+          mon5.state["positions"]["TESTUSDT"].get("tp1_price") is None
+          and not [o for o in mc5._orders
+                   if o.get("type") == "LIMIT"
+                   and o.get("reduceOnly") in ("true", True)])
     logging.disable(logging.NOTSET)
 
 
@@ -4969,6 +4984,11 @@ def test_tp1_midpoint_normal():
              "alasan": "uji"}
     check("TP1 tengah normal: open_position BUY berhasil",
           mon2.open_position(dict(setup)) is True)
+    # v1.7.7: entry Normal kini LIMIT — simulasikan fill (posisi BUY).
+    mc2.positions = [{"symbol": "TESTUSDT", "positionAmt": "5000",
+                      "entryPrice": "0.0100", "markPrice": "0.0100",
+                      "unRealizedProfit": "0.00", "leverage": "20"}]
+    mon2._check_pending_entries()
     tp1 = [o for o in mc2._orders if o.get("type") == "LIMIT"
            and o.get("reduceOnly") in ("true", True)]
     check("TP1 tengah normal: BUY limit @0,0101 qty 2000",
@@ -5648,10 +5668,16 @@ def test_stale_close_reconciled_before_open():
     check("Lubang 1: tutup lama (menang 2 jam lalu) tidak menghalangi open",
           mon2.open_position(dict(setup)) is True
           and len([c for c in mc2.place_calls
-                   if c.get("type") == "MARKET"]) == 1)
+                   if c.get("type") == "LIMIT"]) == 1)
     check("Lubang 1: TUTUP lama (+0,49) tercatat, saldo naik",
           abs(mon2.state["virtual_balance"] - (bal2 + 0.49)) < 1e-9,
           "saldo=%s" % mon2.state["virtual_balance"])
+    # v1.7.7: entry Normal kini LIMIT — simulasikan fill, baru posisi
+    # tercatat dengan entry_time baru (bukan yang lama).
+    mc2.positions = [{"symbol": "TESTUSDT", "positionAmt": "-1000",
+                      "entryPrice": "0.0095", "markPrice": "0.0095",
+                      "unRealizedProfit": "0.00", "leverage": "20"}]
+    mon2._check_pending_entries()
     check("Lubang 1: entry_time baru menimpa yang lama sesudah tercatat",
           mon2.state["positions"]["TESTUSDT"]["entry_time"]
           != "2026-11-26T01:55:00+07:00")
@@ -8649,12 +8675,22 @@ def test_hedge_mode_v175():
             {"symbol": "TESTUSDT", "side": side, "score": 90,
              "qty": 5000, "entry": 0.0100, "tp": tp, "sl": sl,
              "leverage": 20})
+        # v1.7.7: entry Normal kini LIMIT — simulasikan fill, baru
+        # TP2/SL + TP1 dipasang oleh _check_pending_entries.
+        amt = "5000" if side == "BUY" else "-5000"
+        mc.positions = [{"symbol": "TESTUSDT", "positionAmt": amt,
+                         "entryPrice": "0.0100", "markPrice": "0.0100",
+                         "unRealizedProfit": "0.00", "leverage": "20"}]
+        mon._check_pending_entries()
         entry = [c for c in mc.place_calls
-                 if c.get("type") == "MARKET"]
+                 if c.get("type") == "LIMIT"
+                 and c.get("side") == side]
         algo = [c for c in mc.place_calls
                 if c.get("algoType") == "CONDITIONAL"]
-        tp1 = [c for c in mc.place_calls if c.get("type") == "LIMIT"]
-        check("Hedge v1.7.5 entry %s: MARKET positionSide %s" % (side, ps),
+        tp1 = [c for c in mc.place_calls
+               if c.get("type") == "LIMIT"
+               and c.get("side") == lawan]
+        check("Hedge v1.7.5 entry %s: LIMIT positionSide %s" % (side, ps),
               ok and len(entry) == 1
               and entry[0].get("side") == side
               and entry[0].get("positionSide") == ps
@@ -8679,6 +8715,11 @@ def test_hedge_mode_v175():
         {"symbol": "TESTUSDT", "side": "BUY", "score": 90,
          "qty": 5000, "entry": 0.0100, "tp": 0.0102, "sl": 0.0098,
          "leverage": 20})
+    # v1.7.7: entry Normal kini LIMIT — simulasikan fill.
+    mc.positions = [{"symbol": "TESTUSDT", "positionAmt": "5000",
+                     "entryPrice": "0.0100", "markPrice": "0.0100",
+                     "unRealizedProfit": "0.00", "leverage": "20"}]
+    mon._check_pending_entries()
     check("Hedge v1.7.5 entry one-way: tanpa positionSide di semua "
           "order, TP1 reduceOnly",
           ok and all("positionSide" not in c for c in mc.place_calls)
@@ -8995,6 +9036,96 @@ def test_debu_v176():
           mon._klasifikasi_debu(kecil_asing, {}, False) is None)
 
 
+
+def test_sr_ema_normal_v177():
+    """v1.7.7: S/R + EMA 9/20/50/200 mode Normal — LONG naik lolos
+    dengan entry LIMIT di bawah harga dan TP di resistance; LONG
+    di tren 4h turun penuh ditolak; data kurang fail-open."""
+    import logging
+    logging.disable(logging.CRITICAL)
+    mc = MockClient()
+    mon = M.Monitor(_base_cfg(tempfile.mkdtemp(), True), mc, _logger())
+
+    def _naik(iv):
+        """Klines naik 250 candle untuk tes S/R+EMA."""
+        closes = [0.0080 + i * 0.00001 for i in range(250)]
+        return _series(closes)
+
+    def _turun(iv):
+        """Klines turun curam 250 candle untuk tes veto EMA 4h."""
+        closes = [0.0150 - i * 0.00002 for i in range(250)]
+        return _series(closes)
+    # Seri naik: EMA 4h/1h searah naik, harga di atas EMA50.
+    mc.klines = lambda s2, iv, limit=100: _naik(iv)
+    lv, alasan = mon._sr_ema_normal("TESTUSDT", "BUY", 0.0105)
+    check("S/R+EMA v1.7.7: LONG tren naik lolos", lv is not None,
+          "alasan=%s" % alasan)
+    if lv:
+        check("S/R+EMA v1.7.7: entry LIMIT di bawah harga",
+              lv["entry"] < 0.0105 and lv["entry"] >= 0.0100,
+              "entry=%s" % lv["entry"])
+        check("S/R+EMA v1.7.7: TP di atas entry >=0,5%",
+              lv["tp"] > lv["entry"]
+              and (lv["tp"] - lv["entry"]) / lv["entry"] >= 0.005,
+              "tp=%s" % lv["tp"])
+        check("S/R+EMA v1.7.7: SL di bawah entry",
+              lv["sl"] < lv["entry"], "sl=%s" % lv["sl"])
+        check("S/R+EMA v1.7.7: EMA200 1h terhitung",
+              lv["emas"]["1h"][200] is not None,
+              "ema200=%s" % lv["emas"]["1h"][200])
+    # Seri turun curam: veto EMA 4h.
+    mc.klines = lambda s2, iv, limit=100: _turun(iv)
+    lv2, alasan2 = mon._sr_ema_normal("TESTUSDT", "BUY", 0.0100)
+    check("S/R+EMA v1.7.7: LONG ditolak di tren 4h turun penuh",
+          lv2 is None and alasan2 and "EMA 4h" in alasan2,
+          "alasan=%s" % alasan2)
+    # Data kurang: fail-open (None, None).
+    mc2 = MockClient()
+    mon2 = M.Monitor(_base_cfg(tempfile.mkdtemp(), True), mc2, _logger())
+    lv3, alasan3 = mon2._sr_ema_normal("TESTUSDT", "BUY", 0.0100)
+    check("S/R+EMA v1.7.7: data kurang fail-open",
+          lv3 is None and alasan3 is None, "alasan=%s" % alasan3)
+    logging.disable(logging.NOTSET)
+
+
+def test_open_position_normal_limit_v177():
+    """v1.7.7: open_position mode Normal memakai LIMIT GTC (bukan
+    MARKET), dicatat pending_entries mode normal; TikTok tetap
+    MARKET (diuji terpisah)."""
+    import logging
+    logging.disable(logging.CRITICAL)
+    mc = MockClient()
+    mon = M.Monitor(_base_cfg(tempfile.mkdtemp(), False), mc, _logger())
+    setup = dict(_setup_normal_1547())
+    setup["margin_usdt"] = 2.5
+    ok = mon.open_position(setup)
+    calls = [c for c in mc.place_calls if c.get("type") == "LIMIT"]
+    check("Open Normal v1.7.7: LIMIT dikirim, bukan MARKET",
+          ok is True and len(calls) == 1
+          and not any(c.get("type") == "MARKET" for c in mc.place_calls),
+          "place=%s" % mc.place_calls)
+    pe = mon.state.get("pending_entries", {}).get("TESTUSDT")
+    check("Open Normal v1.7.7: pending mode normal tercatat",
+          pe is not None and pe.get("mode") == "normal"
+          and pe.get("tp2_price") == 0.00975,
+          "pending=%s" % pe)
+    logging.disable(logging.NOTSET)
+
+
+def test_load_config_v177_keys():
+    """v1.7.7: config.example.ini memuat kunci baru dan load_config
+    menormalisasinya jadi int."""
+    import logging
+    logging.disable(logging.CRITICAL)
+    cfg = M.load_config(os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "config.example.ini"))
+    check("Config v1.7.7: NORMAL_LIMIT_ENTRY_TIMEOUT_MINUTES=30 (int)",
+          cfg.get("normal_limit_entry_timeout_minutes") == 30,
+          "%s" % cfg.get("normal_limit_entry_timeout_minutes"))
+    logging.disable(logging.NOTSET)
+
+
 def main():
     """Menjalankan semua fungsi tes secara berurutan, mencetak ringkasan jumlah uji dan kegagalan, dan mengembalikan 1 bila ada yang gagal atau 0 bila semua lolos."""
     print("== Uji monitor.py v%s ==" % M.VERSION)
@@ -9146,6 +9277,9 @@ def main():
     test_mode_strategi_live_v174()
     test_hedge_mode_v175()
     test_debu_v176()
+    test_sr_ema_normal_v177()
+    test_open_position_normal_limit_v177()
+    test_load_config_v177_keys()
     bad = [r for r in RESULTS if not r[1]]
     print("\n%d uji, %d gagal." % (len(RESULTS), len(bad)))
     return 1 if bad else 0

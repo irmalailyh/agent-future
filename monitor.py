@@ -57,6 +57,32 @@ di One-way parameter order persis seperti dulu. Satu simbol
 satu posisi tetap aturan keras: dua sisi simbol yang sama
 sama-sama terbuka dari luar monitor = log KRITIS dan tidak
 ada entry baru di simbol itu.
+Aturan S/R + EMA mode Normal (v1.7.7, perintah Irma 15 Des 2026
+21:21 WIB "Tambahkan 2 hal tadi ke aturan mencari open posisi dan
+tp, gunakan limit untuk open posisi, jangan harga market"):
+(1) Support/resistance dari swing high/low 20 candle 1h/4h +
+pivot (PP/R1/S1/R2/S2) candle 1h terakhir yang tutup — dipakai
+mencari harga open DAN TP. (2) EMA 9/20/50/200 di 5m, 15m, 1h, 4h
+— dipakai sebagai support/resistance dinamis DAN veto tren:
+LONG ditolak bila EMA 4h tersusun penuh turun (9<20<50<200) dan
+harga >3% di bawah EMA50 4h, atau EMA 1h turun (EMA50<EMA200 dan
+harga di bawah EMA50); SHORT cermin. Entry mode Normal kini LIMIT
+(GTC, bukan MARKET): LONG di support terdekat di bawah harga
+(jarak 0,1-1,5%; bila support >1,5% di bawah, limit 0,3% di bawah
+harga), SHORT di resistance terdekat di atas harga (cermin).
+TP mode Normal kini di resistance/support terdekat (LONG: resistance
+di atas entry; SHORT: support di bawah entry), minimal 0,5% dari
+entry dan maksimal 5% (bila resistance/support terlalu jauh,
+fallback TP tetap 2,5%); bila TP terlalu dekat (<0,5%) setup
+ditolak. SL: support/resistance berikutnya bila jaraknya 0,5-2%,
+bila tidak, tetap 2% dari entry. Order LIMIT yang belum terisi
+30 menit dibatalkan (NORMAL_LIMIT_ENTRY_TIMEOUT_MINUTES); saat
+terisi, TP2+SL algo + TP1 limit 40% dipasang seperti jalur
+pending harian (tanpa menandai trade sebagai harian). Data EMA200
+butuh 200 candle — bila klines kurang dari 50 candle, gerbang
+EMA/SR dilewati (fail-open) supaya tes mock + simbol baru tetap
+jalan dengan aturan lama; di Binance nyata 250 candle selalu
+tersedia. Mode Harian/TikTok/Scalp TIDAK berubah.
 Sisa debu sesudah tutup penuh (v1.7.6, kejadian LIVE 13 Des
 2026: LITUSDT SELL qty 23,9 ditutup penjaga rugi tapi tick
 tetap mendaftar "LITUSDT SELL -0.00" dan memakan 1 dari 2
@@ -640,7 +666,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-VERSION = "1.7.6"
+VERSION = "1.7.7"
 
 # Deteksi ulang mode posisi akun (v1.7.5): tiap sekian tick
 # (~15 menit pada interval 45 detik) GET /fapi/v1/positionSide/dual
@@ -846,6 +872,9 @@ DEFAULTS = {
     "harian_sl_min_pct": "0.0015",
     "harian_tp2_rr": "2.0",
     "normal_max_loss_usdt": "0.50",
+    # v1.7.7 (perintah Irma 15 Des 2026): entry LIMIT mode Normal
+    # kedaluwarsa 30 menit bila tidak terisi (harian 10 menit).
+    "normal_limit_entry_timeout_minutes": "30",
     "normal_min_market_cap_usdt": "50000000",
     "normal_universe_top_n": "50",
     "manual_close_pct": "0.60",
@@ -960,6 +989,8 @@ ENV_OVERRIDES = {
     "MONITOR_HARIAN_TP2_RR": "harian_tp2_rr",
     "MONITOR_NORMAL_MAX_LOSS_USDT": "normal_max_loss_usdt",
     "MONITOR_NORMAL_MIN_MARKET_CAP_USDT": "normal_min_market_cap_usdt",
+    "MONITOR_NORMAL_LIMIT_ENTRY_TIMEOUT_MINUTES":
+        "normal_limit_entry_timeout_minutes",
     "MONITOR_NORMAL_UNIVERSE_TOP_N": "normal_universe_top_n",
     "MONITOR_MANUAL_CLOSE_PCT": "manual_close_pct",
     "MONITOR_HARIAN_MANUAL_CLOSE_FULL_LOSS_USDT":
@@ -1123,6 +1154,8 @@ def load_config(path):
     # trend4h_penalty). Wajib float (pelajaran v1.5.7).
     cfg["normal_min_market_cap_usdt"] = float(
         cfg["normal_min_market_cap_usdt"])
+    cfg["normal_limit_entry_timeout_minutes"] = int(
+        cfg["normal_limit_entry_timeout_minutes"])
     cfg["manual_close_pct"] = float(cfg["manual_close_pct"])
     # v1.5.34 (perintah Ayah 27 Nov 2026 23:10 WIB) + v1.5.35
     # (perintah Ayah 28 Nov 2026 12:44 WIB): tutup manual harian
@@ -2131,6 +2164,34 @@ def ema(values, period):
     for v in values[period:]:
         e = v * k + e * (1 - k)
     return e
+
+
+def _pivot_levels(k):
+    """Pivot (PP/R1/S1/R2/S2) dari satu candle tutup [o,h,l,c,...]."""
+    h, low, c = float(k[2]), float(k[3]), float(k[4])
+    pp = (h + low + c) / 3.0
+    return {"pp": pp, "r1": 2 * pp - low, "s1": 2 * pp - h,
+            "r2": pp + (h - low), "s2": pp - (h - low)}
+
+
+def _swing_levels(klines, n=20):
+    """High/low swing dari n candle terakhir yang sudah tutup.
+
+    Klines Binance menyertakan candle berjalan di akhir — candle
+    itu dibuang supaya high/low tidak berubah-ubah tiap tick.
+    None bila data kurang dari 2 candle."""
+    closed = klines[:-1] if len(klines) > 1 else klines
+    if len(closed) < 2:
+        return None, None
+    seg = closed[-n:]
+    return (min(float(k[3]) for k in seg),
+            max(float(k[2]) for k in seg))
+
+
+def _emas_for(closes):
+    """EMA 9/20/50/200 dari daftar close; None per periode bila
+    data kurang (ema() butuh >= periode nilai)."""
+    return {p: ema(closes, p) for p in (9, 20, 50, 200)}
 
 
 def macd(closes_list, fast=12, slow=26, signal=9):
@@ -4699,30 +4760,50 @@ class Monitor:
                                   "funding +%.2f%% (long bayar)"
                                   % (rate * 100))
                 return None
-        # SL/TP persen tetap (21 Nov 2026): TP 2,5% / SL 2% dari harga
-        # entry, R:R 1,25:1 — tidak lagi dari ATR (TP 3% terlalu jauh).
+        # v1.7.7 (perintah Irma 15 Des 2026): entry LIMIT di S/R +
+        # EMA 9/20/50/200 (5m/15m/1h/4h); TP di resistance/support
+        # terdekat, SL di level berikutnya / 2%. Bila data EMA/SR
+        # kurang (< 50 candle 1h), fallback aturan lama: TP 2,5% /
+        # SL 2% dari harga, entry LIMIT 0,3% dari harga (tetap LIMIT,
+        # bukan market).
         f = self._flt(symbol)
-        qty = floor_to_step(self.cfg["notional_usdt"] / price, f["stepSize"])
+        levels, tolak_sr = self._sr_ema_normal(symbol, side, price)
+        if tolak_sr:
+            self._note_reject(symbol, side, score, tolak_sr)
+            return None
+        if levels is not None:
+            entry_price = levels["entry"]
+            tp = round_to_tick(levels["tp"], f["tickSize"])
+            sl = round_to_tick(levels["sl"], f["tickSize"])
+            alasan.append("S/R+EMA: entry limit %s, TP di %s %s, SL %s"
+                          % (fmt_price(entry_price, f["tickSize"]),
+                             "resistance" if side == "BUY" else "support",
+                             fmt_price(tp, f["tickSize"]),
+                             fmt_price(sl, f["tickSize"])))
+        else:
+            entry_price = price * 0.997 if side == "BUY" else price * 1.003
+            sl_dist = self._sl_pct() * entry_price
+            tp_dist = self._tp_pct() * entry_price
+            if side == "SELL":
+                sl = round_to_tick(entry_price + sl_dist, f["tickSize"])
+                tp = round_to_tick(entry_price - tp_dist, f["tickSize"])
+            else:
+                sl = round_to_tick(entry_price - sl_dist, f["tickSize"])
+                tp = round_to_tick(entry_price + tp_dist, f["tickSize"])
+        qty = floor_to_step(self.cfg["notional_usdt"] / entry_price,
+                            f["stepSize"])
         if qty <= 0 or qty < f["minQty"]:
             self._note_reject(symbol, side, score, "qty < minQty")
             return None
-        notional = qty * price
+        notional = qty * entry_price
         if notional < f["minNotional"]:
             self._note_reject(symbol, side, score,
                               "notional < minNotional")
             return None
-        sl_dist = self._sl_pct() * price
-        tp_dist = self._tp_pct() * price
-        if sl_dist * qty < 0.30:
+        if abs(entry_price - sl) * qty < 0.30:
             self._note_reject(symbol, side, score,
                               "SL terlalu rapat (< $0,30)")
             return None  # SL terlalu rapat, rawan noise
-        if side == "SELL":
-            sl = round_to_tick(price + sl_dist, f["tickSize"])
-            tp = round_to_tick(price - tp_dist, f["tickSize"])
-        else:
-            sl = round_to_tick(price - sl_dist, f["tickSize"])
-            tp = round_to_tick(price + tp_dist, f["tickSize"])
         # v1.5.47 (perintah Ayah 30 Nov 2026 ~14:49 WIB): leverage
         # efektif = min(maks simbol, max_leverage), dibaca MALAS
         # dari leverageBracket hanya di titik ini (setup sudah lolos
@@ -4740,10 +4821,124 @@ class Monitor:
             return None
         if self._scalp():
             alasan.append("scalp: konfirmasi 15m, TP 2,5%/SL 2%")
-        return {"symbol": symbol, "side": side, "entry": price, "tp": tp,
-                "sl": sl, "qty": qty, "score": score,
+        return {"symbol": symbol, "side": side, "entry": entry_price,
+                "tp": tp, "sl": sl, "qty": qty, "score": score,
                 "alasan": "; ".join(alasan), "leverage": lev,
-                "margin_usdt": margin_needed}
+                "margin_usdt": margin_needed,
+                "support": levels["support"] if levels else None,
+                "resistance": levels["resistance"] if levels else None,
+                "limit_entry": True}
+
+
+    def _sr_ema_normal(self, symbol, side, price):
+        """S/R + EMA mode Normal (v1.7.7, perintah Irma 15 Des 2026).
+
+        Hitung support/resistance (swing 20 candle 1h/4h + pivot
+        1h) dan EMA 9/20/50/200 (5m, 15m, 1h, 4h), lalu turunkan
+        harga entry LIMIT, TP (di resistance/support terdekat) dan
+        SL dari level-level itu.
+
+        Returns:
+            (levels, None) bila lolos — levels berisi entry/tp/sl/
+            support/resistance/emas.
+            (None, None) bila data kurang (< 50 candle 1h) — pemanggil
+            fail-open memakai aturan lama (TP 2,5%/SL 2% dari harga).
+            (None, alasan) bila ditolak (veto tren EMA / TP terlalu
+            dekat) — pemanggil mencatat penolakan dan return None.
+        """
+        try:
+            ks = {iv: self.client.klines(symbol, iv, limit=250)
+                  for iv in ("5m", "15m", "1h", "4h")}
+        except Exception as e:
+            self.log.warning("%s klines EMA/SR gagal (%s).", symbol, e)
+            return None, None
+        k1h, k4h = ks.get("1h") or [], ks.get("4h") or []
+        if len(k1h) < 50:
+            return None, None  # data kurang: fail-open (tes mock dll)
+        emas = {iv: _emas_for(closes(ks[iv]))
+                for iv in ("5m", "15m", "1h", "4h")
+                if ks.get(iv)}
+        e4 = emas.get("4h", {})
+        e1 = emas.get("1h", {})
+        # Veto tren EMA (v1.7.7): jangan lawan tren besar.
+        if all(e4.get(p) is not None for p in (9, 20, 50, 200)):
+            if side == "BUY" and e4[9] < e4[20] < e4[50] < e4[200] \
+                    and price < e4[50] * 0.97:
+                return None, ("EMA 4h turun penuh (9<20<50<200), harga "
+                              "%.1f%% di bawah EMA50 4h"
+                              % ((price / e4[50] - 1) * 100))
+            if side == "SELL" and e4[9] > e4[20] > e4[50] > e4[200] \
+                    and price > e4[50] * 1.03:
+                return None, ("EMA 4h naik penuh (9>20>50>200), harga "
+                              "+%.1f%% di atas EMA50 4h"
+                              % ((price / e4[50] - 1) * 100))
+        if all(e1.get(p) is not None for p in (50, 200)):
+            if side == "BUY" and e1[50] < e1[200] and price < e1[50]:
+                return None, "EMA 1h turun (EMA50<EMA200, harga di bawah EMA50)"
+            if side == "SELL" and e1[50] > e1[200] and price > e1[50]:
+                return None, "EMA 1h naik (EMA50>EMA200, harga di atas EMA50)"
+        low20_1h, high20_1h = _swing_levels(k1h)
+        low20_4h, high20_4h = _swing_levels(k4h)
+        piv = _pivot_levels(last_closed(k1h)) if last_closed(k1h) else None
+        e15 = emas.get("15m", {})
+        if side == "BUY":
+            support_c = [v for v in (low20_1h,
+                                     piv["s1"] if piv else None,
+                                     e15.get(20), e1.get(20), e15.get(50))
+                         if v is not None and v < price]
+            support = max(support_c) if support_c else None
+            resist_c = [v for v in (high20_1h,
+                                    piv["r1"] if piv else None,
+                                    e1.get(50), e4.get(20))
+                        if v is not None and v > price]
+            resistance = min(resist_c) if resist_c else None
+            if support is not None and 0.001 <= (price - support) / price <= 0.015:
+                entry = support
+            else:
+                entry = price * 0.997  # support terlalu jauh: limit 0,3% di bawah harga
+            if resistance is not None and (resistance - entry) / entry >= 0.005:
+                tp = resistance if (resistance - entry) / entry <= 0.05 else entry * 1.025
+            elif resistance is not None:
+                return None, "TP di resistance terlalu dekat (<0,5% dari entry)"
+            else:
+                tp = entry * 1.025
+            sl_c = [v for v in (piv["s2"] if piv else None, low20_4h)
+                    if v is not None and v < entry]
+            sl_below = max(sl_c) if sl_c else None
+            if sl_below is not None and 0.005 <= (entry - sl_below) / entry <= 0.02:
+                sl = sl_below
+            else:
+                sl = entry * 0.98
+        else:  # SELL: entry di resistance, TP di support
+            resist_c = [v for v in (high20_1h,
+                                    piv["r1"] if piv else None,
+                                    e15.get(20), e1.get(20), e15.get(50))
+                        if v is not None and v > price]
+            resistance = min(resist_c) if resist_c else None
+            support_c = [v for v in (low20_1h,
+                                     piv["s1"] if piv else None,
+                                     e1.get(50), e4.get(20))
+                         if v is not None and v < price]
+            support = max(support_c) if support_c else None
+            if resistance is not None and 0.001 <= (resistance - price) / price <= 0.015:
+                entry = resistance
+            else:
+                entry = price * 1.003
+            if support is not None and (entry - support) / entry >= 0.005:
+                tp = support if (entry - support) / entry <= 0.05 else entry * 0.975
+            elif support is not None:
+                return None, "TP di support terlalu dekat (<0,5% dari entry)"
+            else:
+                tp = entry * 0.975
+            sl_c = [v for v in (piv["r2"] if piv else None, high20_4h)
+                    if v is not None and v > entry]
+            sl_above = min(sl_c) if sl_c else None
+            if sl_above is not None and 0.005 <= (sl_above - entry) / entry <= 0.02:
+                sl = sl_above
+            else:
+                sl = entry * 1.02
+        return {"entry": entry, "tp": tp, "sl": sl, "support": support,
+                "resistance": resistance, "emas": emas}, None
 
     def _vwap_24h(self, symbol):
         """VWAP 24 jam (24 candle 1 jam terakhir yang sudah tutup).
@@ -5523,7 +5718,8 @@ class Monitor:
             self.state["tiktok_consec_sl"] = 0
 
     def _check_pending_entries(self):
-        """Cek order LIMIT entry mode harian yang menunggu fill.
+        """Cek order LIMIT entry (mode harian DAN mode normal v1.7.7)
+        yang menunggu fill.
         - Terisi (posisi muncul di positionRisk): batalkan sisa order
           limit bila masih ada, buat state posisi berflag harian,
           pasang TP2+SL algo + TP1 limit reduce-only 40%, hitung
@@ -5569,7 +5765,7 @@ class Monitor:
                     "risk_usdt": pe["risk_usdt"],
                     "margin_usdt": pe["margin_usdt"],
                     "qty_open": qty,
-                    "harian": True,
+                    "harian": pe.get("mode", "harian") == "harian",
                     "scalp": False,
                     "entry_price": pos["entry"],
                     "qty": qty,
@@ -5589,13 +5785,18 @@ class Monitor:
                                   "(tutup lama ikut tercatat saat posisi ini "
                                   "tutup).", symbol, st["entry_time"])
                 self.state["positions"][symbol] = st
-                self.state["harian_trades_today"] = \
-                    self.state.get("harian_trades_today", 0) + 1
+                if pe.get("mode", "harian") == "harian":
+                    self.state["harian_trades_today"] = \
+                        self.state.get("harian_trades_today", 0) + 1
+                    self.log.info("%s limit entry TERISI @%s qty %s — trade "
+                                  "harian #%d hari ini.",
+                                  symbol, pos["entry"], qty,
+                                  self.state["harian_trades_today"])
+                else:
+                    self.log.info("%s limit entry TERISI @%s qty %s "
+                                  "(mode normal).",
+                                  symbol, pos["entry"], qty)
                 del pending[symbol]
-                self.log.info("%s limit entry TERISI @%s qty %s — trade "
-                              "harian #%d hari ini.",
-                              symbol, pos["entry"], qty,
-                              self.state["harian_trades_today"])
                 # TP2 + SL algo SEGERA (TP algo = TP2, closePosition).
                 ok = self.ensure_tp_sl(pos, pe["tp2_price"], pe["sl_price"])
                 if not ok:
@@ -5612,9 +5813,13 @@ class Monitor:
                                           pe["tp1_price"], tp1_qty)
                 self._save_state()
                 continue
-            # Belum ada posisi: cek umur order.
+            # Belum ada posisi: cek umur order (normal 30 mnt,
+            # harian 10 mnt; pending lama tanpa "mode" = harian).
+            timeout = (self.cfg["normal_limit_entry_timeout_minutes"]
+                       if pe.get("mode") == "normal"
+                       else self.cfg["harian_limit_entry_timeout_minutes"])
             age_min = (ts_ms() - pe["placed_ms"]) / 60000.0
-            if age_min >= self.cfg["harian_limit_entry_timeout_minutes"]:
+            if age_min >= timeout:
                 try:
                     self.client.cancel_order(symbol, pe["order_id"])
                 except Exception as e:
@@ -5650,7 +5855,9 @@ class Monitor:
             return False
 
     def open_position(self, setup):
-        """Buka posisi market, lalu PASANG TP/SL SEGERA + verifikasi aktif."""
+        """Buka posisi — mode Normal/Harian pakai LIMIT (v1.7.7),
+        TikTok/Scalp market — lalu PASANG TP/SL SEGERA + verifikasi
+        aktif (untuk LIMIT: sesudah fill, di _check_pending_entries)."""
         symbol = setup["symbol"]
         if self.cfg["read_only"]:
             self.log.info("[BACA-SAJA] Setup A-grade %s %s (skor %d) ditemukan — "
@@ -5767,6 +5974,7 @@ class Monitor:
                 self._note_entry_failed_2027(symbol, e)
                 return False
             self.state.setdefault("pending_entries", {})[symbol] = {
+                "mode": "harian",
                 "side": setup["side"], "qty": qty, "price": entry,
                 "order_id": r.get("orderId"), "placed_ms": ts_ms(),
                 "tp1_price": setup["tp1_price"],
@@ -5782,6 +5990,55 @@ class Monitor:
                           "fill.", symbol, setup["side"], entry, qty,
                           r.get("orderId"), setup["tp1_price"],
                           setup["tp2_price"], setup["sl"], margin)
+            self._save_state()
+            return True
+        if not setup.get("tiktok") and not self._scalp():
+            # v1.7.7 (perintah Irma 15 Des 2026): mode Normal TIDAK
+            # lagi MARKET — entry LIMIT (GTC) di harga setup["entry"]
+            # (support/resistance dari _sr_ema_normal). Order dicatat
+            # pending; fill-nya dicek tiap tick oleh
+            # _check_pending_entries (TP2+SL algo + TP1 limit 40%
+            # dipasang di sana, sesudah posisi benar-benar terisi).
+            # TikTok dan Scalp tetap MARKET seperti dulu.
+            lev = setup.get("leverage", self.cfg["max_leverage"])
+            if not self._set_leverage(symbol, lev):
+                return False
+            f = self._flt(symbol)
+            entry = round_to_tick(setup["entry"], f["tickSize"])
+            qty = floor_to_step(setup["qty"], f["stepSize"])
+            tp1_price, tp1_qty = self._tp1_for(
+                symbol, setup["side"], entry, qty, setup["tp"])
+            try:
+                r = self.client.place_order(
+                    symbol=symbol, side=setup["side"], type="LIMIT",
+                    quantity=fmt_qty(qty, f["stepSize"]),
+                    price=fmt_price(entry, f["tickSize"]),
+                    timeInForce="GTC", **self._ps_params(setup["side"]))
+            except Exception as e:
+                self.log.error("%s limit entry gagal: %s", symbol, e)
+                self._tangani_galat_4061(e)
+                self._note_entry_failed_2027(symbol, e)
+                return False
+            self.state.setdefault("pending_entries", {})[symbol] = {
+                "mode": "normal",
+                "side": setup["side"], "qty": qty, "price": entry,
+                "order_id": r.get("orderId"), "placed_ms": ts_ms(),
+                "tp1_price": tp1_price,
+                "tp2_price": setup["tp"],
+                "tp1_qty": tp1_qty,
+                "sl_price": setup["sl"],
+                "risk_usdt": abs(entry - setup["sl"]) * qty,
+                "margin_usdt": setup.get("margin_usdt",
+                                         self.cfg["margin_usdt"]),
+                "sl_dist": abs(entry - setup["sl"]),
+            }
+            self.log.info("%s %s LIMIT entry %s qty %s (orderId %s, "
+                          "TP %s / SL %s, margin $%.2f) — menunggu fill "
+                          "(maks %d mnt).",
+                          symbol, setup["side"], entry, qty,
+                          r.get("orderId"), setup["tp"], setup["sl"],
+                          setup.get("margin_usdt", self.cfg["margin_usdt"]),
+                          self.cfg["normal_limit_entry_timeout_minutes"])
             self._save_state()
             return True
         # v1.5.47: set leverage efektif (min maks simbol,
