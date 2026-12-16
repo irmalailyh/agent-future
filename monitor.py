@@ -113,7 +113,19 @@ Aturan yang dikodekan (dari Prompt-Trading-Futures-Binance.md):
   v1.5.30 — sebelumnya None lolos diam-diam di mode normal).
   Kualitas di atas kuantitas.
 - Filter market cap (v1.5.40): market cap >= $50 juta (CoinGecko, cache 1 jam) + candle 1 menit aktif. Volume 1 jam DIHAPUS (perintah Ayah 29 Nov 2026 19:48 WIB) — penolak terbanyak sore 29 Nov (10-13 dari 40 kandidat/scan).
-- TP/SL via Algo Order API (POST /fapi/v1/algoOrder, algoType=CONDITIONAL,
+- Gerbang candle konfirmasi 1 jam DIHAPUS di mode Normal (v1.7.8,
+perintah Irma 16 Des 2026 15:12 WIB — "hilangkan aturan cek candle
+1 jam terakhir harus hijau"): LONG tidak lagi wajib candle 1h
+hijau dan SHORT tidak lagi wajib candle 1h merah. Alasannya:
+candle 1h sering merah/hijau terlambat — pantulan sudah jalan di
+15m/1m. Skor diseimbangkan supaya maks tetap 100: 25 poin gerbang
+candle dipindah ke MA7 15m (20 -> 35) dan RSI 1h (10 -> 20) di
+mode Normal; mode Scalp TIDAK berubah (konfirmasi 15m tetap
+wajib, skor lama 25/20/10). Veto tren 1h/4h (MA7) dan gerbang
+S/R + EMA v1.7.7 tetap jalan — jadi arah tren besar masih
+dijaga, hanya warna candle 1h terakhir yang tidak lagi
+menentukan lolos/tidak.
+TP/SL via Algo Order API (POST /fapi/v1/algoOrder, algoType=CONDITIONAL,
   triggerPrice, closePosition=true) — order kondisional DITOLAK di
   POST /fapi/v1/order sejak migrasi Algo Service (error -4120),
   dipasang segera setelah entry, diverifikasi aktif; kalau hilang/gagal,
@@ -666,7 +678,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-VERSION = "1.7.7"
+VERSION = "1.7.8"
 
 # Deteksi ulang mode posisi akun (v1.7.5): tiap sekian tick
 # (~15 menit pada interval 45 detik) GET /fapi/v1/positionSide/dual
@@ -4651,23 +4663,26 @@ class Monitor:
         if ma7_15 is None or ma7_4h is None or ma7_1h is None:
             self._note_reject(symbol, side, 0, "MA tidak tersedia")
             return None
-        # Candle konfirmasi: mode scalp pakai 15 menit (lebih cepat),
-        # mode normal pakai 1 jam.
-        conf = "15m" if self._scalp() else "1h"
-        last_conf = last_closed(k15) if self._scalp() else last_1h
+        # Candle konfirmasi: HANYA mode scalp (15 menit) — mode
+        # Normal TIDAK lagi memakai candle konfirmasi 1h (v1.7.8,
+        # perintah Irma 16 Des 2026: gerbang 1h hijau/merah dihapus).
+        conf = "15m"
+        last_conf = last_closed(k15)
         score, alasan = 0, []
         if side == "SELL":
-            if not candle_is_red(last_conf):
-                self._note_reject(symbol, side, 0,
-                                  "%s hijau (short butuh merah)" % conf)
-                return None  # short: candle konfirmasi HARUS merah (reversal)
-            score += 25
-            alasan.append("%s merah" % conf)
+            if self._scalp():
+                if not candle_is_red(last_conf):
+                    self._note_reject(symbol, side, 0,
+                                      "15m hijau (short butuh merah)")
+                    return None  # scalp: candle 15m HARUS merah
+                score += 25
+                alasan.append("15m merah")
             if price >= ma7_15:
                 self._note_reject(symbol, side, score,
                                   "di atas MA7 15m")
                 return None  # harga HARUS di bawah MA(7) 15m
-            score += 20
+            # v1.7.8: mode Normal MA7 35 poin (dulu 20 + 25 candle).
+            score += 20 if self._scalp() else 35
             alasan.append("di bawah MA7 15m")
             if rsi_1h is None:
                 self._note_reject(symbol, side, score,
@@ -4677,7 +4692,8 @@ class Monitor:
                 self._note_reject(symbol, side, score,
                                   "RSI 1h %.0f (< 60)" % rsi_1h)
                 return None  # spike belum ekstrem (RSI 1h < 60)
-            score += 10
+            # v1.7.8: mode Normal RSI 20 poin (dulu 10 + 25 candle).
+            score += 10 if self._scalp() else 20
             alasan.append("RSI 1h %.0f" % rsi_1h)
             if candle_is_red(k1m[-2]):
                 score += 15
@@ -4703,17 +4719,19 @@ class Monitor:
             else:
                 alasan.append("market cap tidak diketahui (fail-open)")
         else:  # BUY (pantulan)
-            if not candle_is_green(last_conf):
-                self._note_reject(symbol, side, 0,
-                                  "%s merah (long butuh hijau)" % conf)
-                return None  # long: candle konfirmasi HARUS hijau (pantulan)
-            score += 25
-            alasan.append("%s hijau" % conf)
+            if self._scalp():
+                if not candle_is_green(last_conf):
+                    self._note_reject(symbol, side, 0,
+                                      "15m merah (long butuh hijau)")
+                    return None  # scalp: candle 15m HARUS hijau
+                score += 25
+                alasan.append("15m hijau")
             if price <= ma7_15:
                 self._note_reject(symbol, side, score,
                                   "di bawah MA7 15m")
                 return None  # harga HARUS di atas MA(7) 15m
-            score += 20
+            # v1.7.8: mode Normal MA7 35 poin (dulu 20 + 25 candle).
+            score += 20 if self._scalp() else 35
             alasan.append("di atas MA7 15m")
             if rsi_1h is None:
                 self._note_reject(symbol, side, score,
@@ -4723,7 +4741,8 @@ class Monitor:
                 self._note_reject(symbol, side, score,
                                   "RSI 1h %.0f (> 40)" % rsi_1h)
                 return None  # pantulan belum ekstrem (RSI 1h > 40)
-            score += 10
+            # v1.7.8: mode Normal RSI 20 poin (dulu 10 + 25 candle).
+            score += 10 if self._scalp() else 20
             alasan.append("RSI 1h %.0f" % rsi_1h)
             if candle_is_green(k1m[-2]):
                 score += 15

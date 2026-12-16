@@ -673,7 +673,8 @@ def test_near_miss():
     t = {"symbol": "TESTUSDT", "priceChangePercent": "12.5",
          "quoteVolume": "500000000", "lastPrice": "0.0100",
          "highPrice": "0.0110", "lowPrice": "0.0080"}
-    # 1h jatuh terus: short gugur di gate RSI (skor 45), long gugur di 1h (0)
+    # 1h jatuh terus: short gugur di gate RSI (skor 35 v1.7.8: MA7 35,
+    # tanpa 25 poin candle 1h), long gugur di MA7 15m (0)
     mc = MockClient()
     mon = M.Monitor(_base_cfg(tempfile.mkdtemp(), True), mc, _logger())
     orig = mc.klines
@@ -682,7 +683,7 @@ def test_near_miss():
         _series(fall) if iv == "1h" else orig(s, iv, limit))
     check("Near-miss: _evaluate gugur mencatat alasan",
           mon._evaluate(t, "SELL") is None and mon._near_miss is not None
-          and mon._near_miss["score"] == 45
+          and mon._near_miss["score"] == 35
           and "RSI" in mon._near_miss["reason"],
           "%s" % mon._near_miss)
     # scan() penuh: tidak ada setup, near-miss tetap yang tertinggi.
@@ -697,7 +698,7 @@ def test_near_miss():
         M.fetch_market_caps = orig_fetch
     check("Near-miss: scan kosong menyimpan kandidat terbaik",
           got_scan is None and mon._near_miss is not None
-          and mon._near_miss["score"] == 45
+          and mon._near_miss["score"] == 35
           and mon._near_miss["symbol"] == "TESTUSDT",
           "%s" % mon._near_miss)
     logging.disable(logging.NOTSET)
@@ -715,8 +716,9 @@ def test_scan_rejects_detail():
     t_low = {"symbol": "LOWUSDT", "priceChangePercent": "-12.5",
              "quoteVolume": "100000000", "lastPrice": "0.0100",
              "highPrice": "0.0110", "lowPrice": "0.0080"}
-    # 1h jatuh terus: TESTUSDT short gugur di gate RSI (skor 45),
-    # LOWUSDT long gugur di "1h merah" (skor 0). v1.5.40: filter
+    # 1h jatuh terus: TESTUSDT short gugur di gate RSI (skor 35
+    # v1.7.8), LOWUSDT long gugur di MA7 15m (skor 0 — gerbang
+    # candle 1h sudah dihapus v1.7.8). v1.5.40: filter
     # volume 1h sudah dihapus — scan mode normal menghangatkan cache
     # market cap, jadi fetch di-stub mati supaya tes tidak menyentuh
     # jaringan (fail-open: kandidat lolos filter market cap).
@@ -744,13 +746,13 @@ def test_scan_rejects_detail():
           got is None and len(mon._rejects) == 2
           and syms == {"TESTUSDT", "LOWUSDT"},
           "rejects=%s" % (mon._rejects,))
-    check("Detail tolak: alasan berbeda-beda (RSI vs 1h merah)",
+    check("Detail tolak: alasan berbeda-beda (RSI vs MA7 15m)",
           len(set(reasons)) == 2 and any("RSI" in r for r in reasons),
           "reasons=%s" % (reasons,))
-    check("Detail tolak: near-miss tetap yang skor tertinggi (TESTUSDT 45)",
+    check("Detail tolak: near-miss tetap yang skor tertinggi (TESTUSDT 35)",
           mon._near_miss is not None
           and mon._near_miss["symbol"] == "TESTUSDT"
-          and mon._near_miss["score"] == 45,
+          and mon._near_miss["score"] == 35,
           "%s" % mon._near_miss)
     # Scan berikutnya me-reset daftar (tidak menumpuk dari scan lama).
     mc.tickers = [dict(t)]
@@ -1631,8 +1633,9 @@ def test_scalp_mode():
     mcN2 = MockClient()
     mcN2.klines = mcS2.klines
     monN2 = M.Monitor(_base_cfg(tempfile.mkdtemp(), False), mcN2, _logger())
-    check("Scalp: mode normal menolak bila 1h hijau",
-          monN2._evaluate(t, "SELL") is None)
+    check("Scalp: mode normal LOLOS walau 1h hijau (v1.7.8: gerbang "
+          "candle 1h dihapus)",
+          monN2._evaluate(t, "SELL") is not None)
     # --- TP/SL 1% -----------------------------------------------------------
     if s2:
         monS2.filters["TESTUSDT"] = {"tickSize": 0.00001, "stepSize": 1,

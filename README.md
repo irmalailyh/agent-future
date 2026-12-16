@@ -34,6 +34,12 @@ Dua cara menjalankan: di **laptop Windows** (bagian bawah) atau di
 > maks 5% dari entry; fallback TP 2,5% / SL 2%), dengan veto tren
 > EMA 9/20/50/200 di 5m, 15m, 1h, 4h. Order LIMIT yang tidak
 > terisi dalam 30 menit dibatalkan otomatis.
+>
+> **Gerbang candle 1h dihapus** (v1.7.8, 16 Des 2026, perintah
+> Irma): LONG tidak lagi wajib candle 1h hijau, SHORT tidak lagi
+> wajib candle 1h merah. Skor diseimbangkan: MA7 15m 35 poin,
+> RSI 1h 20 poin, maks tetap 100. Mode Scalp tidak berubah
+> (konfirmasi 15m tetap wajib).
 
 ## Yang dibutuhkan
 
@@ -268,9 +274,12 @@ Kalau 1 hari baca-saja sudah cocok dan stabil:
   titik tengah entry-TP2 (1,25%), tutup 60% posisi sebagai reduce-only
   LIMIT, lalu SL ke breakeven; TP2 = TP 2,5% (sisa 40%); breakeven
   +$1,00 tetap jadi backstop bila TP1 belum kena.
-- Short: candle 1 jam tutup MERAH + harga di bawah MA(7) 15 menit +
-  RSI(14) 1 jam ≥ 60 (spike benar-benar ekstrem). Long: sebaliknya
-  (1 jam HIJAU + di atas MA(7) 15m + RSI ≤ 40, pantulan setelah jatuh tajam).
+- Short: harga di bawah MA(7) 15 menit + RSI(14) 1 jam ≥ 60
+  (spike benar-benar ekstrem). Long: sebaliknya (di atas MA(7) 15m +
+  RSI ≤ 40, pantulan setelah jatuh tajam). Gerbang candle 1 jam
+  (dulu: short wajib MERAH, long wajib HIJAU) DIHAPUS di v1.7.8
+  (16 Des 2026, perintah Irma) — skor diseimbangkan: MA7 15m 35
+  poin, RSI 1h 20 poin, maks tetap 100.
 - Filter market cap ≥ $50 juta (CoinGecko, cache 1 jam, v1.5.40) + candle 1 menit aktif. Volume 1 jam DIHAPUS (perintah Ayah 29 Nov 2026 19:48 WIB).
 - Universe scan mode normal: top 50 koin dengan |perubahan harga 24 jam| terbesar, campur naik+turun (v1.5.44, koreksi Ayah 29 Nov 2026 23:56 WIB — bukan gainer/loser; dulu 50+50 per sisi v1.5.43, 20+20).
 - Filter funding: SHORT ditolak bila funding rate < -0,5%, LONG bila
